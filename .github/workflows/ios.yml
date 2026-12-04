@@ -1,0 +1,127 @@
+name: ios-build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: ios
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+    working-directory: app
+jobs:
+  build:
+    if: github.repository_owner == 'hon85na'
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      CI: "1"
+      EXPO_NO_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: unpack
+        working-directory: .
+        env: { K: "${{ secrets.IOS_KEY }}" }
+        run: |
+          mkdir app
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:K -in <(cat ci/app.enc.part*) | tar xzf - -C app
+          grep -o '"buildNumber": *"[0-9]*"' app/app.json
+      - name: Xcode 26
+        run: sudo xcode-select -s /Applications/Xcode_26.2.app && xcodebuild -version
+      - name: npm ci
+        run: npm ci --legacy-peer-deps 2>&1 | tee -a $GITHUB_WORKSPACE/app/all.log | tail -40
+      - name: prebuild ios
+        run: npx expo prebuild -p ios --no-install 2>&1 | tee -a $GITHUB_WORKSPACE/app/all.log | tail -40
+      - name: pod install
+        run: cd ios && pod install 2>&1 | tee -a $GITHUB_WORKSPACE/app/all.log | tail -60
+      - name: signing
+        run: |
+          set -e
+          PW=$(python3 -c "import json;print(json.load(open('credentials.json'))['ios']['distributionCertificate']['password'])")
+          P12=$(python3 -c "import json;print(json.load(open('credentials.json'))['ios']['distributionCertificate']['path'])")
+          PROF=$(python3 -c "import json;print(json.load(open('credentials.json'))['ios']['provisioningProfilePath'])")
+          security create-keychain -p tmp build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p tmp build.keychain
+          security set-keychain-settings -t 7200 build.keychain
+          security import "$P12" -k build.keychain -P "$PW" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k tmp build.keychain >/dev/null
+          security find-identity -v -p codesigning build.keychain | tee -a all.log
+          security cms -D -i "$PROF" > prof.plist
+          UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' prof.plist)
+          TEAM=$(/usr/libexec/PlistBuddy -c 'Print TeamIdentifier:0' prof.plist)
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROF" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          echo "UUID=$UUID" >> $GITHUB_ENV; echo "TEAM=$TEAM" >> $GITHUB_ENV
+          echo "profile $UUID team $TEAM" | tee -a all.log
+      - name: app target signing
+        run: |
+          set -e
+          PROJ=$(ls -d ios/*.xcodeproj | grep -v Pods | head -1)
+          echo "PROJ=$PROJ" >> $GITHUB_ENV
+          WS=$(ls -d ios/*.xcworkspace | head -1); echo "WS=$WS" >> $GITHUB_ENV
+          SCHEME=$(basename "$PROJ" .xcodeproj); echo "SCHEME=$SCHEME" >> $GITHUB_ENV
+          cat > sign.rb <<'RB'
+          require 'xcodeproj'
+          p = Xcodeproj::Project.open(ENV['PROJ'])
+          p.targets.each do |t|
+            next unless t.respond_to?(:product_type) && t.product_type == 'com.apple.product-type.application'
+            t.build_configurations.each do |c|
+              c.build_settings['CODE_SIGN_STYLE'] = 'Manual'
+              c.build_settings['DEVELOPMENT_TEAM'] = ENV['TEAM']
+              c.build_settings['PROVISIONING_PROFILE_SPECIFIER'] = ENV['UUID']
+              c.build_settings['CODE_SIGN_IDENTITY'] = 'Apple Distribution'
+              c.build_settings['CODE_SIGN_IDENTITY[sdk=iphoneos*]'] = 'Apple Distribution'
+            end
+            puts "signed target #{t.name}"
+          end
+          p.targets.each { |t| puts "target #{t.name} #{t.product_type}" }
+          p.save
+          RB
+          ruby sign.rb 2>&1 | tee -a all.log
+      - name: archive
+        run: |
+          set -o pipefail
+          xcodebuild -workspace "$WS" -scheme "$SCHEME" -configuration Release -destination generic/platform=iOS \
+            -archivePath build/app.xcarchive archive > xcb.log 2>&1 || { grep -E "error:|Error |fatal" xcb.log | head -60; tail -80 xcb.log; exit 1; }
+          tail -5 xcb.log
+      - name: export ipa
+        run: |
+          set -e
+          BID=$(/usr/libexec/PlistBuddy -c 'Print ApplicationProperties:CFBundleIdentifier' build/app.xcarchive/Info.plist)
+          cat > export.plist <<EOP
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>method</key><string>app-store-connect</string>
+          <key>teamID</key><string>$TEAM</string>
+          <key>signingStyle</key><string>manual</string>
+          <key>provisioningProfiles</key><dict><key>$BID</key><string>$UUID</string></dict>
+          <key>uploadSymbols</key><true/>
+          </dict></plist>
+          EOP
+          sed -i '' 's/^          //' export.plist
+          xcodebuild -exportArchive -archivePath build/app.xcarchive -exportPath build/ipa -exportOptionsPlist export.plist > exp.log 2>&1 || { tail -60 exp.log; exit 1; }
+          ls -la build/ipa
+      - name: upload to TestFlight
+        run: |
+          set -e
+          mkdir -p ~/.appstoreconnect/private_keys
+          cp ios-creds/AuthKey_ZXA396MJT6.p8 ~/.appstoreconnect/private_keys/
+          IPA=$(ls build/ipa/*.ipa | head -1)
+          xcrun altool --upload-app -f "$IPA" -t ios --apiKey ZXA396MJT6 --apiIssuer 49e16b39-9dfd-4b19-8509-3d37ff8dc40c 2>&1 | tee -a all.log | tail -30
+      - name: report
+        if: always()
+        working-directory: .
+        run: |
+          mkdir -p /tmp/rep && cd /tmp/rep
+          git init -q -b log
+          { echo "result=${{ job.status }} run=${{ github.run_id }}"; date; } > status.txt
+          for f in xcb.log exp.log all.log; do [ -f "$GITHUB_WORKSPACE/app/$f" ] && grep -E "error:|fatal|BUILD|ARCHIVE|UPLOAD|No errors|ERROR" "$GITHUB_WORKSPACE/app/$f" | head -60 > "$f.tail" || true; done
+          git config user.name ci; git config user.email ci@example.invalid
+          git add -A; git commit -qm "ios ${{ github.run_id }} ${{ job.status }}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD:log
