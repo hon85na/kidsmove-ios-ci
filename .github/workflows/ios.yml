@@ -62,7 +62,7 @@ jobs:
         run: |
           set -e
           PROJ=$(ls -d ios/*.xcodeproj | grep -v Pods | head -1)
-          echo "PROJ=$PROJ" >> $GITHUB_ENV
+          export PROJ; echo "PROJ=$PROJ" >> $GITHUB_ENV
           WS=$(ls -d ios/*.xcworkspace | head -1); echo "WS=$WS" >> $GITHUB_ENV
           SCHEME=$(basename "$PROJ" .xcodeproj); echo "SCHEME=$SCHEME" >> $GITHUB_ENV
           cat > sign.rb <<'RB'
