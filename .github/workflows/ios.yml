@@ -15,7 +15,7 @@ defaults:
 jobs:
   build:
     if: github.repository_owner == 'hon85na'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 150
     env:
       CI: "1"
@@ -31,7 +31,7 @@ jobs:
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:K -in <(cat ci/app.enc.part*) | tar xzf - -C app
           grep -o '"buildNumber": *"[0-9]*"' app/app.json
       - name: Xcode 26
-        run: sudo xcode-select -s /Applications/Xcode_26.2.app && xcodebuild -version
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26.2.app /Applications/Xcode_26*.app 2>/dev/null | head -1)" && xcodebuild -version
       - name: npm ci
         run: npm ci --legacy-peer-deps 2>&1 | tee -a $GITHUB_WORKSPACE/app/all.log | tail -40
       - name: prebuild ios
